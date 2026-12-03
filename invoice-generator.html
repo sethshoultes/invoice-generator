@@ -166,6 +166,21 @@
         if (saved) setPasscode(saved);
       }, []);
 
+      // The next free number for a date prefix (MMDDYYYY-N). Compares the
+      // numbers after the dash as numbers, so "-10" comes after "-9".
+      const nextInvoiceNumber = async (dateStr) => {
+        const { data, error } = await supabase
+          .from('invoices')
+          .select('invoice_number')
+          .like('invoice_number', `${dateStr}-%`);
+        if (error) throw error;
+        const highest = (data || []).reduce((max, row) => {
+          const match = row.invoice_number.match(/-(\d+)$/);
+          return match ? Math.max(max, parseInt(match[1], 10)) : max;
+        }, 0);
+        return `${dateStr}-${highest + 1}`;
+      };
+
       // Auto-generate invoice number when entering Details step
       useEffect(() => {
         const generateInvoiceNumber = async () => {
@@ -175,28 +190,8 @@
                             today.getDate().toString().padStart(2, '0') +
                             today.getFullYear();
 
-            // Check database for existing invoices with this date prefix
             try {
-              const { data, error } = await supabase
-                .from('invoices')
-                .select('invoice_number')
-                .like('invoice_number', `${dateStr}-%`)
-                .order('invoice_number', { ascending: false })
-                .limit(1);
-
-              if (error) throw error;
-
-              let nextNumber = 1;
-              if (data && data.length > 0) {
-                // Extract the number after the dash and increment
-                const lastInvoice = data[0].invoice_number;
-                const match = lastInvoice.match(/-(\d+)$/);
-                if (match) {
-                  nextNumber = parseInt(match[1]) + 1;
-                }
-              }
-
-              updateInvoiceData('invoiceNumber', `${dateStr}-${nextNumber}`);
+              updateInvoiceData('invoiceNumber', await nextInvoiceNumber(dateStr));
             } catch (err) {
               console.error('Error generating invoice number:', err);
               // Fallback to -1 if there's an error
@@ -539,13 +534,29 @@
             payment_status: 'unpaid'
           };
 
-          const { data: newInvoice, error: invoiceError } = await supabase
+          let { data: newInvoice, error: invoiceError } = await supabase
             .from('invoices')
             .insert([invoiceData])
             .select()
             .single();
 
+          // The number was taken since it was picked (another save, or this
+          // one saved twice). Take the next free number for the same date and
+          // tell the user, instead of failing the save.
+          const prefix = (invoiceData.invoice_number || '').match(/^(\d{8})-\d+$/);
+          for (let tries = 0; invoiceError && invoiceError.code === '23505' && prefix && tries < 3; tries++) {
+            invoiceData.invoice_number = await nextInvoiceNumber(prefix[1]);
+            ({ data: newInvoice, error: invoiceError } = await supabase
+              .from('invoices')
+              .insert([invoiceData])
+              .select()
+              .single());
+          }
+
           if (invoiceError) throw invoiceError;
+          if (newInvoice.invoice_number !== invoiceToSave.invoiceNumber) {
+            alert(`Invoice ${invoiceToSave.invoiceNumber} was already used, so this one was saved as ${newInvoice.invoice_number}.`);
+          }
 
           // Create line items
           const lineItemsData = lineItems.map((item, index) => ({
