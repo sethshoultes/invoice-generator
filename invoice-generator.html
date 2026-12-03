@@ -129,6 +129,10 @@
       const [passcodeStatus, setPasscodeStatus] = useState('ok');
       const invoiceRef = useRef(null);
       const importInputRef = useRef(null);
+      // A save in flight: a second Download click waits instead of saving again.
+      const savingRef = useRef(false);
+      // The saved invoice the form is showing (loaded from history or just saved); null for a new one.
+      const [editingInvoiceId, setEditingInvoiceId] = useState(null);
 
       const [lineItems, setLineItems] = useState([]);
       const [savedClients, setSavedClients] = useState([]);
@@ -166,6 +170,21 @@
         if (saved) setPasscode(saved);
       }, []);
 
+      // The next free number for a date prefix (MMDDYYYY-N). Compares the
+      // numbers after the dash as numbers, so "-10" comes after "-9".
+      const nextInvoiceNumber = async (dateStr) => {
+        const { data, error } = await supabase
+          .from('invoices')
+          .select('invoice_number')
+          .like('invoice_number', `${dateStr}-%`);
+        if (error) throw error;
+        const highest = (data || []).reduce((max, row) => {
+          const match = row.invoice_number.match(/-(\d+)$/);
+          return match ? Math.max(max, parseInt(match[1], 10)) : max;
+        }, 0);
+        return `${dateStr}-${highest + 1}`;
+      };
+
       // Auto-generate invoice number when entering Details step
       useEffect(() => {
         const generateInvoiceNumber = async () => {
@@ -175,28 +194,8 @@
                             today.getDate().toString().padStart(2, '0') +
                             today.getFullYear();
 
-            // Check database for existing invoices with this date prefix
             try {
-              const { data, error } = await supabase
-                .from('invoices')
-                .select('invoice_number')
-                .like('invoice_number', `${dateStr}-%`)
-                .order('invoice_number', { ascending: false })
-                .limit(1);
-
-              if (error) throw error;
-
-              let nextNumber = 1;
-              if (data && data.length > 0) {
-                // Extract the number after the dash and increment
-                const lastInvoice = data[0].invoice_number;
-                const match = lastInvoice.match(/-(\d+)$/);
-                if (match) {
-                  nextNumber = parseInt(match[1]) + 1;
-                }
-              }
-
-              updateInvoiceData('invoiceNumber', `${dateStr}-${nextNumber}`);
+              updateInvoiceData('invoiceNumber', await nextInvoiceNumber(dateStr));
             } catch (err) {
               console.error('Error generating invoice number:', err);
               // Fallback to -1 if there's an error
@@ -539,13 +538,29 @@
             payment_status: 'unpaid'
           };
 
-          const { data: newInvoice, error: invoiceError } = await supabase
+          let { data: newInvoice, error: invoiceError } = await supabase
             .from('invoices')
             .insert([invoiceData])
             .select()
             .single();
 
+          // The number was taken by another invoice since it was picked. Take
+          // the next free number for the same date instead of failing the save.
+          const prefix = (invoiceData.invoice_number || '').match(/^(\d{8})-\d+$/);
+          const numberTaken = (err) => err && err.code === '23505' && /invoice_number/.test(err.message || '');
+          for (let tries = 0; numberTaken(invoiceError) && prefix && tries < 3; tries++) {
+            invoiceData.invoice_number = await nextInvoiceNumber(prefix[1]);
+            ({ data: newInvoice, error: invoiceError } = await supabase
+              .from('invoices')
+              .insert([invoiceData])
+              .select()
+              .single());
+          }
+
           if (invoiceError) throw invoiceError;
+          if (newInvoice.invoice_number !== invoiceToSave.invoiceNumber) {
+            updateInvoiceData('invoiceNumber', newInvoice.invoice_number);
+          }
 
           // Create line items
           const lineItemsData = lineItems.map((item, index) => ({
@@ -592,6 +607,7 @@
           };
 
           setInvoiceHistory([invoice, ...invoiceHistory]);
+          setEditingInvoiceId(invoice.id);
           return invoice;
         } catch (e) {
           console.error('Error saving invoice:', e);
@@ -681,18 +697,25 @@
           servicesSummary: invoice.servicesSummary
         });
         setLineItems(invoice.lineItems || []);
+        setEditingInvoiceId(invoice.id);
         setShowHistory(false);
         setStep(4); // Go to preview
       };
 
       // Duplicate invoice (copy to create new)
-      const duplicateInvoice = (invoice) => {
+      const duplicateInvoice = async (invoice) => {
         // Generate new invoice number
         const today = new Date();
         const dateStr = (today.getMonth() + 1).toString().padStart(2, '0') +
                         today.getDate().toString().padStart(2, '0') +
                         today.getFullYear();
-        const newNumber = `${dateStr}-${invoiceHistory.length + 1}`;
+        let newNumber;
+        try {
+          newNumber = await nextInvoiceNumber(dateStr);
+        } catch (e) {
+          alert('Error picking an invoice number: ' + e.message);
+          return;
+        }
 
         setInvoiceData({
           companyName: invoiceData.companyName,
@@ -713,6 +736,7 @@
           servicesSummary: invoice.servicesSummary
         });
         setLineItems(invoice.lineItems || []);
+        setEditingInvoiceId(null);
         setShowHistory(false);
         setStep(2); // Go to line items to review/edit
       };
@@ -912,21 +936,29 @@
           jsPDF: { unit: 'in', format: 'letter', orientation: 'portrait' }
         };
 
-        // Save invoice to history before generating PDF
-        const existingInvoice = invoiceHistory.find(inv => inv.invoiceNumber === invoiceData.invoiceNumber);
-        if (!existingInvoice) {
-          saveInvoiceToHistory(invoiceData);
-        } else {
-          // Update existing invoice
-          updateInvoiceInHistory(existingInvoice.id, {
-            ...invoiceData,
-            lineItems: lineItems,
-            subtotal: subtotal,
-            total: total
-          });
+        if (savingRef.current) return;
+        savingRef.current = true;
+        try {
+          // Save before generating the PDF, so the PDF shows the saved number.
+          if (editingInvoiceId) {
+            await updateInvoiceInHistory(editingInvoiceId, {
+              ...invoiceData,
+              lineItems: lineItems,
+              subtotal: subtotal,
+              total: total
+            });
+          } else {
+            const saved = await saveInvoiceToHistory(invoiceData);
+            if (!saved) return;
+            if (saved.invoiceNumber !== invoiceData.invoiceNumber) {
+              alert(`Invoice ${invoiceData.invoiceNumber} was already used, so this one was saved as ${saved.invoiceNumber}. Click Download PDF again to get the PDF with the new number.`);
+              return;
+            }
+          }
+          await html2pdf().set(opt).from(element).save();
+        } finally {
+          savingRef.current = false;
         }
-
-        await html2pdf().set(opt).from(element).save();
       };
 
       const formatCurrency = (amount) => {
