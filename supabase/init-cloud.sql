@@ -196,27 +196,41 @@ CREATE TRIGGER update_line_items_updated_at BEFORE UPDATE ON public.line_items
 CREATE TRIGGER update_recurring_items_updated_at BEFORE UPDATE ON public.recurring_items
     FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
 
--- Update invoice totals when line items change
+-- Update invoice totals when line items change. Kept identical to
+-- supabase/migrations/20261203100000_totals_trigger_both_invoices.sql, which says why
+-- it runs as its owner (#6) and why the revoke must stay (#8).
 CREATE OR REPLACE FUNCTION public.update_invoice_totals()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+    inv record;
 BEGIN
-    UPDATE public.invoices
-    SET
-        subtotal = (
-            SELECT COALESCE(SUM(total_price), 0)
-            FROM public.line_items
-            WHERE invoice_id = COALESCE(NEW.invoice_id, OLD.invoice_id)
-        ),
-        total = (
-            SELECT COALESCE(SUM(total_price), 0)
-            FROM public.line_items
-            WHERE invoice_id = COALESCE(NEW.invoice_id, OLD.invoice_id)
-        ) + COALESCE(adjustments, 0),
-        updated_at = NOW()
-    WHERE id = COALESCE(NEW.invoice_id, OLD.invoice_id);
+    FOR inv IN
+        SELECT DISTINCT id FROM unnest(ARRAY[NEW.invoice_id, OLD.invoice_id]) AS id
+        WHERE id IS NOT NULL
+    LOOP
+        UPDATE public.invoices
+        SET
+            subtotal = (
+                SELECT COALESCE(SUM(total_price), 0)
+                FROM public.line_items
+                WHERE invoice_id = inv.id
+            ),
+            total = (
+                SELECT COALESCE(SUM(total_price), 0)
+                FROM public.line_items
+                WHERE invoice_id = inv.id
+            ) + COALESCE(adjustments, 0),
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = inv.id;
+    END LOOP;
     RETURN COALESCE(NEW, OLD);
 END;
-$$ LANGUAGE plpgsql;
+$$;
+REVOKE ALL ON FUNCTION public.update_invoice_totals() FROM PUBLIC, anon, authenticated;
 
 CREATE TRIGGER update_invoice_totals_on_insert AFTER INSERT ON public.line_items
     FOR EACH ROW EXECUTE FUNCTION public.update_invoice_totals();
