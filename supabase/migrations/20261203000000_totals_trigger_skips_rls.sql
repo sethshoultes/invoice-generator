@@ -43,8 +43,9 @@ begin
 end;
 $$;
 
--- A trigger function cannot be called directly, and firing a trigger does not check
--- EXECUTE, so nobody needs it.
+-- Keep this revoke. It is what stops a caller attaching this owner-privileged function
+-- to a table of their own and rewriting any invoice's totals with no passcode. Firing
+-- a trigger does not check EXECUTE, so the real triggers still run.
 revoke all on function public.update_invoice_totals() from public, anon, authenticated;
 
 do $$
